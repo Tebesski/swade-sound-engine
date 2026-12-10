@@ -1,0 +1,89 @@
+.sse-editor {
+  --sse-edge: var(--color-border-light-2);
+  --sse-panel: var(--input-background);
+  --sse-behavior: color-mix(in srgb, var(--color-text-accent) 12%, transparent);
+  --sse-muted: var(--color-text-secondary);
+}
+
+.sse-editor .dialog-form { min-height: 0; }
+.sse-editor .dialog-content {
+  max-block-size: 67dvh;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: .65rem;
+}
+.sse-editor .sse-entries {
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  align-content: start;
+  padding-inline-end: .3rem;
+}
+
+.sse-editor :is(.sse-entries, .sse-behaviors, .sse-variations, .sse-body) {
+  display: grid;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.sse-editor :is(details, .sse-entries) { min-width: 0; }
+.sse-editor details {
+  border: 1px solid var(--sse-edge);
+  border-radius: .4rem;
+}
+
+.sse-editor .sse-entry {
+  border-inline-start: .22rem solid var(--color-text-accent);
+  background: var(--sse-panel);
+}
+
+.sse-editor .sse-behavior > summary { background: var(--sse-behavior); }
+.sse-editor .sse-variation { border-style: dashed; }
+.sse-editor .sse-conditions {
+  border: 0;
+  color: var(--sse-muted);
+}
+
+.sse-editor summary {
+  cursor: pointer;
+  padding: .45rem .6rem;
+  border-radius: .32rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.sse-editor details[open] > summary { margin-bottom: .45rem; }
+.sse-editor [data-summary-actors], .sse-editor [data-clip] {
+  margin-inline-start: .55rem;
+  color: var(--sse-muted);
+  font-size: var(--font-size-12);
+  font-weight: 400;
+}
+
+.sse-editor .sse-body { padding: 0 .6rem .6rem; }
+.sse-editor label { display: grid; gap: .2rem; min-width: 0; }
+.sse-editor :is(input, file-picker) { min-width: 0; width: 100%; }
+.sse-editor p { margin: 0; }
+.sse-editor .sse-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .45rem;
+}
+
+.sse-editor .sse-line {
+  display: flex;
+  align-items: end;
+  gap: .35rem;
+}
+
+.sse-editor .sse-line > label { flex: 1; }
+.sse-editor button[data-sse-action] { align-self: end; justify-self: start; }
+.sse-editor .dialog-content > button[data-sse-action] { align-self: start; }
+.sse-editor button[data-sse-action][aria-label] { flex: 0 0 auto; width: var(--button-size, 2rem); padding: 0; }
+.sse-editor .sse-warning {
+  color: var(--color-text-warning, var(--color-text-primary));
+  overflow-wrap: anywhere;
+}
+
+.sse-editor [hidden] { display: none; }

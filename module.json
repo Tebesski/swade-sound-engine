@@ -1,0 +1,21 @@
+{
+   "id": "swade-sound-engine",
+   "title": "SWADE Sound Engine",
+   "description": "Play actor sound effects on SWADE rolls, actions, movement, damage and other game events.",
+   "version": "#{VERSION}#",
+   "compatibility": { "minimum": "14", "verified": "14", "maximum": "14" },
+   "relationships": {
+      "systems": [
+         {
+            "id": "swade",
+            "type": "system",
+            "compatibility": { "minimum": "6.0.4" }
+         }
+      ]
+   },
+   "esmodules": ["scripts/main.mjs"],
+   "styles": ["styles/editor.css"],
+   "url": "#{URL}#",
+   "manifest": "#{MANIFEST}#",
+   "download": "#{DOWNLOAD}#"
+}
