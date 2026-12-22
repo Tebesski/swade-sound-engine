@@ -4,6 +4,7 @@
    "description": "Play actor sound effects on SWADE rolls, actions, movement, damage and other game events.",
    "version": "#{VERSION}#",
    "compatibility": { "minimum": "14", "verified": "14", "maximum": "14" },
+   "socket": true,
    "relationships": {
       "systems": [
          {

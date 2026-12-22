@@ -1,42 +1,48 @@
+import {MODULE_ID} from "./shared.mjs";
+
 const extensions = [".ogg", ".mp3", ".wav", ".flac", ".webm", ".m4a", ".aac", ".opus"];
 const wildcards = new Map();
 const maxPatterns = 128;
-const maxPreloads = 64;
-let revision = 0;
 
 async function browseWildcard(pattern) {
   const picker = CONFIG.ux.FilePicker;
   const s3 = picker.matchS3URL?.(pattern)?.groups;
   const options = {wildcard: true, extensions};
   if (s3) return picker.browse("s3", s3.key, {...options, bucket: s3.bucket});
+  const forge = globalThis.ForgeVTT?.ASSETS_LIBRARY_URL_PREFIX;
+  if (forge && pattern.startsWith(forge)) return picker.browse("forgevtt", pattern, options);
   if (!/^(?:\/)?(?:cards|css|fonts|icons|lang|scripts|sounds|ui)\//.test(pattern))
     return picker.browse("data", pattern, options);
   const result = await picker.browse("data", pattern, options).catch(() => null);
   return result?.files?.length ? result : picker.browse("public", pattern, options);
 }
 
-function wildcardFiles(pattern) {
+export function audioFiles(pattern, {refresh = false} = {}) {
   const cached = wildcards.get(pattern);
-  if (cached && Date.now() < cached.expires) return cached.files ?? cached.request;
+  if (cached && (cached.expires === Infinity || (!refresh && Date.now() < cached.expires))) return cached.files ?? cached.request;
   if (!cached && wildcards.size >= maxPatterns) wildcards.delete(wildcards.keys().next().value);
   const entry = {expires: Infinity};
   wildcards.set(pattern, entry);
-  entry.request = browseWildcard(pattern).then(({files = []}) => {
+  let timer;
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({}), 12000); });
+  entry.request = Promise.race([browseWildcard(pattern), timeout]).then(({files = []}) => {
     entry.files = files;
-    if (!files.length) entry.expires = Date.now() + 5000;
+    entry.expires = Date.now() + (files.length ? 60000 : 5000);
     return files;
   }).catch(error => {
     if (wildcards.get(pattern) === entry) wildcards.delete(pattern);
     throw error;
-  });
+  }).finally(() => clearTimeout(timer));
   return entry.request;
 }
 
-export async function playSound(path, broadcast = false, indexedFiles) {
+export async function playSound(path, broadcast = false, indexedFiles, {preview = false} = {}) {
+  const cues = game.modules?.get(MODULE_ID)?.api;
+  if (cues?.play) return !!(await cues.play(path, {broadcast, files: indexedFiles, preview}));
   let src = path;
   if (path?.includes("*")) {
     if (!indexedFiles && game.user?.hasPermission?.("FILES_BROWSE") === false) return false;
-    const files = indexedFiles ?? wildcardFiles(path);
+    const files = indexedFiles ?? audioFiles(path);
     const choices = Array.isArray(files) ? files : await files;
     src = choices[Math.floor(Math.random() * choices.length)];
   }
@@ -53,9 +59,8 @@ export async function indexAudioFiles(entries) {
   const indexed = new Map();
   for (let offset = 0; offset < patterns.length; offset += 6) {
     await Promise.all(patterns.slice(offset, offset + 6).map(async pattern => {
-      wildcards.delete(pattern);
       try {
-        indexed.set(pattern, await wildcardFiles(pattern));
+        indexed.set(pattern, await audioFiles(pattern, {refresh: true}));
       } catch (error) {
         console.warn("swade-sound-engine | Could not index audio files", pattern, error);
       }
@@ -68,52 +73,7 @@ export async function indexAudioFiles(entries) {
   return entries;
 }
 
-const idle = () => new Promise(resolve => {
-  if (globalThis.requestIdleCallback) requestIdleCallback(resolve);
-  else setTimeout(resolve, 0);
-});
-
 export function warmSounds(sources) {
-  const current = ++revision;
-  wildcards.clear();
-  if (!sources.size || !game.audio) return;
-  void (async () => {
-    // Resolve a bounded set of wildcards and let Foundry manage decoded buffer memory.
-    await idle();
-    if (current !== revision) return;
-    const paths = [];
-    const patterns = [];
-    for (const [path, indexed] of sources) {
-      if (!path.includes("*")) paths.push(path);
-      else if (indexed) paths.push(...indexed.slice(0, maxPreloads));
-      else if (game.user?.hasPermission?.("FILES_BROWSE") !== false && patterns.length < maxPatterns) patterns.push(path);
-    }
-    const resolvePatterns = async () => {
-      for (const pattern of patterns) {
-        if (current !== revision) return;
-        const files = await Promise.resolve().then(() => wildcardFiles(pattern)).catch(() => []);
-        paths.push(...files.slice(0, maxPreloads));
-      }
-    };
-    const expanded = resolvePatterns();
-    if (game.audio.locked) await game.audio.unlock;
-    const loaded = new Set();
-    const preload = async () => {
-      for (const src of paths) {
-        if (current !== revision || loaded.size >= maxPreloads) return;
-        if (src.includes("*") || loaded.has(src)) continue;
-        loaded.add(src);
-        await idle();
-        if (current !== revision) return;
-        try {
-          await game.audio.create({src, context: game.audio.interface}).load();
-        } catch (error) {
-          console.debug("swade-sound-engine | Could not preload", src, error);
-        }
-      }
-    };
-    await preload();
-    await expanded;
-    await preload();
-  })();
+  const cues = game.modules?.get(MODULE_ID)?.api;
+  cues?.preload?.(Array.from(sources, ([path, files]) => ({path, files})));
 }

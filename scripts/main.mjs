@@ -1,8 +1,9 @@
 import {installSfxEngine, setSfxEngineRules} from "./engine.mjs";
 import {registerEditor} from "./editor.mjs";
-import {indexAudioFiles} from "./playback.mjs";
+import {audioFiles, indexAudioFiles} from "./playback.mjs";
 import {normalizeEntries} from "./rules.mjs";
 import {COMBAT_ID, MODULE_ID, RULES_SETTING} from "./shared.mjs";
+import {installCuePlayback, playCue, preloadCues, prepareCue} from "./cues.mjs";
 
 const setting = namespace => game.settings.storage.get("world").getSetting(`${namespace}.${RULES_SETTING}`);
 
@@ -18,6 +19,7 @@ function readEntries() {
 
 let migration;
 Hooks.once("init", () => {
+  game.modules.get(MODULE_ID).api = Object.freeze({play: playCue, prepare: prepareCue, preload: preloadCues, resolveFiles: audioFiles});
   game.settings.register(MODULE_ID, RULES_SETTING, {
     scope: "world", config: false, type: Array, default: [], onChange: setSfxEngineRules
   });
@@ -28,6 +30,7 @@ Hooks.once("init", () => {
 });
 
 Hooks.once("ready", () => {
+  installCuePlayback();
   const entries = readEntries();
   installSfxEngine(entries);
   if (!setting(MODULE_ID) && entries.length && game.users.activeGM?.isSelf) {

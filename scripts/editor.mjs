@@ -283,7 +283,7 @@ function bindEditor(root, traits) {
       case "preview": {
         const path = read(variation, "src");
         if (!path) { ui.notifications.warn("Choose a sound to preview."); break; }
-        void playSound(path).then(played => {
+        void playSound(path, false, undefined, {preview: true}).then(played => {
           if (!played) ui.notifications.warn("Could not play any audio from this path.");
         }).catch(report);
         break;
