@@ -39,39 +39,62 @@ function play(rules, event, heard) {
   }
 }
 
-function eventDetails({actor, source, target, item, names, result, band, raises, critical, rollContext, actorFlags, combatRoll, attackRoll}) {
+function eventDetails({actor, source, target, item, effect, names, result, band, raises, critical, rollContext, actorFlags, targetFlags,
+  combatRoll, resolvedDamage}) {
   const effects = effectsApi();
-  const flags = (doc, token) => doc ? effects?.getFlags?.(doc, token) ?? [] : [];
-  const combined = (doc, token) => [...flags(doc, token), ...flags(token)];
-  const token = target?.actor === actor ? target : source?.actor === actor ? source : actor?.token;
+  const documentFlags = (doc, token) => doc && effects?.getFlags?.(doc, token);
+  const combined = (doc, token) => doc ? [...documentFlags(doc, token) ?? [], ...documentFlags(token) ?? []] : undefined;
   const context = memoize(() => {
-    const context = rollContext?.();
-    let roll = context?.roll ?? [];
-    const range = band ? `${band}-range` : context?.attackRanges?.find(entry => entry.uuid === target?.uuid)?.flag;
-    if (range && !roll.includes(range)) roll = [...roll.filter(flag => !rangeFlags.has(flag)), range];
-    if (result && attackRoll) {
-      const outcome = result === "hit" || result === "distracted"
+    const saved = rollContext?.();
+    if (!saved?.hasRoll && !combatRoll) return saved;
+    let roll = saved?.roll ?? [];
+    const range = rangeFlags.has(`${band}-range`) ? `${band}-range`
+      : saved?.attackRanges?.find(entry => entry.uuid === target?.uuid)?.flag;
+    if (!resolvedDamage && (range || target && saved?.attackRanges?.length)) {
+      roll = roll.filter(flag => !rangeFlags.has(flag));
+      if (range) roll.push(range);
+    }
+    if (result) {
+      const successful = ["hit", "distracted", "success", "raise"].includes(result);
+      const outcome = successful
         ? raises ? [`raise-${raises}`, "success"] : ["success"]
         : critical ? ["critical-failure", "fail"] : ["fail"];
       roll = [...roll.filter(flag => !outcomeFlag.test(flag)), ...outcome];
     }
-    return {...context, roll, hasRoll: context?.hasRoll ?? !!combatRoll};
+    const scoped = {...saved, roll, hasRoll: true};
+    return resolvedDamage ? scoped : effects?.withGrantedRollFlags?.(scoped) ?? scoped;
   });
+  const sourceToken = memoize(() => source ?? resolve(context()?.tokenUuid));
+  const targetToken = memoize(() => target ?? resolve(context()?.targetUuids?.[0]));
+  const selectedItem = memoize(() => resolve(context()?.itemUuid) ?? (typeof item === "function" ? item() : item));
   const lookups = {
-    actor: actorFlags ?? memoize(() => combined(actor, token)),
-    target: memoize(() => {
-      const token = target ?? resolve(context().targetUuids?.[0]);
-      return combined(token?.actor, token);
+    roll: () => context()?.hasRoll ? context().roll : undefined,
+    opposed: () => context()?.hasRoll ? context().opposed : undefined,
+    actor: actorFlags ?? memoize(() => {
+      const defender = targetToken(), attacker = sourceToken();
+      return combined(actor, defender?.actor === actor ? defender : attacker?.actor === actor ? attacker : actor?.token);
     }),
-    attacker: memoize(() => context().attacker ?? combined(source?.actor, source)),
-    item: memoize(() => context().item ?? flags(typeof item === "function" ? item() : item))
+    target: targetFlags ?? memoize(() => combined(targetToken()?.actor, targetToken())),
+    effect: memoize(() => effect ? [...documentFlags(effect) ?? [], ...effect.statuses ?? []] : undefined),
+    attacker: memoize(() => {
+      const token = sourceToken();
+      const saved = context();
+      return saved?.actorUuid || Array.isArray(saved?.attacker) && saved.attacker.length
+        ? saved.attacker ?? combined(token?.actor, token) : combined(token?.actor, token);
+    }),
+    item: memoize(() => {
+      const saved = context();
+      return saved?.itemUuid || Array.isArray(saved?.item) && saved.item.length
+        ? saved.item ?? documentFlags(selectedItem()) : documentFlags(selectedItem());
+    })
   };
   const contexts = new Map();
   return {names: names && memoize(names), result, testPredicate: effects?.testPredicate,
     flagContext(key) {
-      if (!contexts.has(key)) contexts.set(key, key === "actor" ? {actor: lookups.actor()}
-        : {...context(), ...(lookups[key] && {[key]: lookups[key]()}),
-          ...(key === "item" && item && {hasRoll: true})});
+      if (!contexts.has(key)) {
+        const flags = lookups[key]?.();
+        contexts.set(key, Array.isArray(flags) ? {[key === "effect" ? "actor" : key]: flags, hasRoll: true} : null);
+      }
       return contexts.get(key);
     }};
 }
@@ -87,13 +110,14 @@ function damageSound(trigger, actor, detail, effect) {
   const message = detail?.messageId && game.messages.get(detail.messageId);
   const rollContext = memoize(() => {
     const context = message && effectsApi()?.getRollContext?.(message);
-    return detail?.rollFlags ? {...context, roll: detail.rollFlags, hasRoll: true} : context;
+    return Array.isArray(detail?.rollFlags) ? {...context, ...detail.rollContext, roll: detail.rollFlags, hasRoll: true} : context;
   });
-  play(rules, eventDetails({actor, names: effect && (() => [effect.name, ...effect.statuses]),
+  play(rules, eventDetails({actor, effect, names: effect && (() => [effect.name, ...effect.statuses]),
     source: resolve(detail?.sourceUuid ?? message?.flags?.[COMBAT_ID]?.attack?.sourceTokenUuid),
     target: resolve(detail?.targetUuid), item: detail?.itemUuid || message
       ? () => detail?.itemUuid ? resolve(detail.itemUuid) : rollItem(message) : undefined,
-    rollContext}));
+    rollContext, targetFlags: Array.isArray(detail?.targetFlags) ? () => detail.targetFlags : undefined,
+    resolvedDamage: Array.isArray(detail?.rollFlags)}));
 }
 
 function actionSound(actor, details, rules = forActor("action", actor)) {
@@ -125,7 +149,7 @@ function attackSounds(message, attack, actor, base, selectionPhase = false) {
   const effects = effectsApi();
   const roll = message.significantRoll;
   const rollContext = attack.suppression ? memoize(() => ({
-    hasRoll: true, roll: ["suppressive-fire", ...(attack.profiles ?? []).flatMap(profile => profile.flags ?? [])]
+    hasRoll: true, roll: ["attack", "trait", attack.kind, "suppressive-fire", ...(attack.profiles ?? []).flatMap(profile => profile.flags ?? [])]
   })) : base.rollContext;
   const outgoingNeedsOutcome = outgoing.some(rule => rule.needsOutcome);
   const targetInfo = row => {
@@ -140,8 +164,8 @@ function attackSounds(message, attack, actor, base, selectionPhase = false) {
     const {target, incoming = [], targetFlags} = targetInfo(row);
     if (!incoming.length && !outgoing.length) return;
     const context = flags ? () => ({...rollContext(), roll: flags}) : rollContext;
-    const details = {...base, target, result, raises, critical,
-      band: row?.band, rollContext: context, combatRoll: true, attackRoll: true};
+    const details = {...base, target, targetFlags, result, raises, critical,
+      band: row?.band, rollContext: context, combatRoll: true};
     if (incoming.length) play(incoming, eventDetails({...details, actor: target.actor, actorFlags: targetFlags}));
     if (outgoing.length) {
       if (!heard.has(shot)) heard.set(shot, new Set());

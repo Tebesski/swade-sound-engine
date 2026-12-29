@@ -17,7 +17,18 @@ export const soundFlagSources = Object.freeze({
   actor: "Actor flags",
   attacker: "Attacker flags",
   target: "Target flags",
+  effect: "Received effect flags",
   item: "Item flags"
+});
+
+export const soundFlagExamples = Object.freeze({
+  roll: "weapon,melee,silver",
+  opposed: "grapple",
+  actor: "wounded-*",
+  attacker: "dim-light",
+  target: "shield",
+  effect: "stunned",
+  item: "silver"
 });
 
 const cleanName = value => String(value ?? "").trim().toLowerCase();
@@ -83,15 +94,18 @@ export function missingActorPatterns(value, names) {
 }
 
 function flagPredicate(source, expression) {
+  if (!String(expression ?? "").trim()) return null;
   const alternatives = String(expression ?? "").split(";").map(group => group.split(",").flatMap(raw => {
     const flag = raw.trim();
+    if (!flag) return [];
     const negate = flag.startsWith("!");
     const value = negate ? flag.slice(1).trim() : flag;
-    if (!/[a-z0-9*]/i.test(value.normalize("NFKD"))) return [];
-    const node = {op: "flag", source, flag: value};
+    if (!/[\p{L}\p{N}*]/u.test(value.normalize("NFKD"))) return [null];
+    // A received effect is a document context. Reuse Better Effects' non-roll predicate source.
+    const node = {op: "flag", source: source === "effect" ? "actor" : source, flag: value};
     return [negate ? {op: "not", child: node} : node];
   })).filter(group => group.length);
-  if (!alternatives.length) return null;
+  if (!alternatives.length || alternatives.some(group => group.includes(null))) return {op: "any", children: []};
   return {op: "any", children: alternatives.map(children => ({op: "all", children}))};
 }
 
@@ -111,6 +125,7 @@ export function compileSoundRules(entries) {
       const delay = Math.min(2_147_483_647, Math.max(0, Math.trunc(Number(sound.delay) || 0)));
       const predicates = Object.entries(sound.flags ?? {}).flatMap(([source, expression]) => {
         if (!Object.hasOwn(soundFlagSources, source)) return [];
+        if (source === "effect" && !["effect", "incapacitated"].includes(trigger)) return [];
         const predicate = flagPredicate(source, expression);
         return predicate ? [{source, predicate}] : [];
       });
@@ -159,5 +174,8 @@ export function compileSoundRules(entries) {
 export function matchesSound(rule, event) {
   if (rule.result && rule.result !== event.result && !(rule.result === "success" && event.result === "raise")) return false;
   if (rule.match && !event.names?.().some(name => name && rule.match(cleanName(name)))) return false;
-  return rule.predicates.every(({source, predicate}) => event.testPredicate?.(predicate, event.flagContext(source)));
+  return rule.predicates.every(({source, predicate}) => {
+    const context = event.flagContext(source);
+    return context && event.testPredicate?.(predicate, context);
+  });
 }

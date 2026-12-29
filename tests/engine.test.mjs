@@ -49,6 +49,69 @@ test("Suppressive Fire waits for casualty selection before playing its pending r
   assert.deepEqual(suppressionSoundShots({selected: ["c"], results}, true).map(row => row.result), ["hit", "distracted"]);
 });
 
+test("audio conditions distinguish sources, target range, and resolved damage flags", () => {
+  const callbacks = new Map(), played = [];
+  const document = (uuid, name, tags = []) => ({uuid, name, tags});
+  const archer = document("Actor.archer", "Archer", ["dim-light", "silver"]);
+  const bow = document("Actor.archer.Item.bow", "Bow", ["bow"]);
+  const first = {uuid: "Token.first", actor: document("Actor.first", "First", ["shield"])};
+  const second = {uuid: "Token.second", actor: document("Actor.second", "Second", ["оглушен"])};
+  second.actor.documentName = "Actor";
+  second.actor.system = {wounds: {value: 0}};
+  const entries = [
+    {actors: "Archer", sounds: [
+      {trigger: "attack", src: "wrong-silver.ogg", flags: {roll: "silver"}},
+      {trigger: "attack", src: "bow.ogg", flags: {attacker: "dim-light", item: "bow", roll: "attack"}},
+      {trigger: "action", src: "reload.ogg", flags: {item: "bow"}},
+      {trigger: "action", src: "missing-item.ogg", flags: {item: "!bow"}},
+      {trigger: "action", src: "invalid.ogg", flags: {item: "bow,!"}}
+    ]},
+    {actors: "First", sounds: [{trigger: "attacked", src: "shield-hit.ogg", flags: {target: "shield", roll: "short-range,success"}}]},
+    {actors: "Second", sounds: [
+      {trigger: "attacked", src: "long-shot.ogg", flags: {actor: "оглуш*", roll: "long-range,fail"}},
+      {trigger: "attacked", src: "wrong-range.ogg", flags: {roll: "short-range"}},
+      {trigger: "wound", src: "fire-wound.ogg", flags: {item: "bow", roll: "damage-fire", target: "vulnerable"}},
+      {trigger: "effect", src: "stunned.ogg", flags: {effect: "stunned", roll: "damage-fire"}},
+      {trigger: "effect", src: "wrong-roll-stunned.ogg", flags: {roll: "stunned"}}
+    ]}
+  ];
+  const match = (node, context) => {
+    if (node.op === "any") return node.children.some(child => match(child, context));
+    if (node.op === "all") return node.children.every(child => match(child, context));
+    if (node.op === "not") return !match(node.child, context);
+    const prefix = node.flag.endsWith("*");
+    return context[node.source]?.some(flag => prefix ? flag.startsWith(node.flag.slice(0, -1)) : flag === node.flag);
+  };
+  const effects = {getFlags: doc => doc.tags ?? [], getRollContext: message => message.context, testPredicate: match};
+  globalThis.game = {user: {id: "local"}, modules: new Map([["swade-better-effects", {api: effects}]]),
+    scenes: new Map(), messages: new Map(), users: {}};
+  globalThis.CONFIG = {Item: {documentClass: class {}}};
+  globalThis.foundry = {utils: {fromUuidSync: uuid => [first, second, bow].find(doc => doc.uuid === uuid)},
+    audio: {AudioHelper: {play: ({src}) => played.push(src)}}};
+  globalThis.Hooks = {on: (hook, callback) => callbacks.set(hook, callback)};
+  installSfxEngine(entries);
+
+  const message = {id: "attack", speakerActor: archer, significantRoll: {total: 6, options: {rollType: "trait"}},
+    context: {hasRoll: true, actorUuid: archer.uuid, itemUuid: bow.uuid, attacker: archer.tags, item: bow.tags,
+      roll: ["attack", "short-range"], attackRanges: [{uuid: first.uuid, flag: "short-range"}, {uuid: second.uuid, flag: "long-range"}]},
+    flags: {[COMBAT_ID]: {attack: {kind: "ranged", targets: [{uuid: first.uuid, tn: 4}, {uuid: second.uuid, tn: 8}]}}}};
+  game.messages.set(message.id, message);
+  callbacks.get("createChatMessage")(message, {}, "local");
+  assert.deepEqual(played.splice(0), ["reload.ogg", "shield-hit.ogg", "bow.ogg", "long-shot.ogg"]);
+  callbacks.get("swadeBetterCombatActionTaken")(archer, {action: "Reload", item: bow});
+  callbacks.get("swadeBetterCombatActionTaken")(archer, {action: "Aim"});
+  assert.deepEqual(played.splice(0), ["reload.ogg"]);
+
+  const update = {"system.wounds.value": 1}, operation = {betterCombatSfx: {messageId: message.id, targetUuid: second.uuid,
+    rollFlags: ["damage-fire", "damage"], targetFlags: ["vulnerable"]}};
+  callbacks.get("preUpdateActor")(second.actor, update, operation, "local");
+  second.actor.system.wounds.value = 1;
+  callbacks.get("updateActor")(second.actor, update, operation, "local");
+  callbacks.get("createActiveEffect")({parent: second.actor, name: "Stun", active: true,
+    statuses: new Set(["stunned"])}, operation, "local");
+  assert.deepEqual(played, ["fire-wound.ogg", "stunned.ogg"]);
+});
+
 test("commit hooks play concurrent Wound, Action, Trait, Power, effect and movement sounds only on the initiating client", async () => {
   const callbacks = new Map();
   const played = [];

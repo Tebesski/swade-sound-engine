@@ -1,4 +1,4 @@
-import {missingActorPatterns, soundFlagSources, soundTriggers} from "./rules.mjs";
+import {missingActorPatterns, soundFlagExamples, soundFlagSources, soundTriggers} from "./rules.mjs";
 import {playSound} from "./playback.mjs";
 import {MODULE_ID, report} from "./shared.mjs";
 
@@ -7,7 +7,6 @@ const field = (row, key) => row.querySelector(`[data-field="${key}"]`);
 const read = (row, key) => field(row, key).value.trim();
 const clip = path => path?.split(/[\\/]/).at(-1);
 const set = {entry: ".sse-entry", behavior: ".sse-behavior", variation: ".sse-variation"};
-const rollExample = "weapon,melee,sharp;weapon,ranged,!sharp,raise-*";
 const attackResults = {"": "Any", hit: "Hit", miss: "Missed", distracted: "Distracted (Suppressive Fire)"};
 const rollResults = {"": "Any", success: "Success or raise", raise: "Raise", fail: "Failure", "critical-failure": "Critical failure"};
 
@@ -56,10 +55,11 @@ function variationRow(sound = {}, open = false) {
       <details class="sse-conditions">
         <summary>Better Effects conditions</summary>
         <div class="sse-body">
-          <p class="hint">Use commas for AND, semicolons for OR, ! for NOT, and * as a wildcard.</p>
-          ${Object.entries(soundFlagSources).map(([key, label]) => `<label><span>${label}</span>
+          <p class="hint">Roll flags describe the action. Use Item flags for the weapon or power used, Target flags for the defender's equipment, and Actor flags for the actor who triggers the sound.</p>
+          <p class="hint">Separate AND conditions with commas and OR groups with semicolons. Use ! for NOT and * as a wildcard.</p>
+          ${Object.entries(soundFlagSources).map(([key, label]) => `<label${key === "effect" ? ' data-when="effect incapacitated"' : ""}><span>${label}</span>
             <input type="text" data-flag="${key}" value="${escape(sound.flags?.[key])}"
-              placeholder="${key === "roll" ? rollExample : ""}"></label>`).join("")}
+              placeholder="${soundFlagExamples[key]}"></label>`).join("")}
         </div>
       </details>
     </div>
