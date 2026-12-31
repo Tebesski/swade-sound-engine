@@ -1,9 +1,8 @@
-import {COMBAT_ID, MODULE_ID, wrapMethod} from "./shared.mjs";
+import {COMBAT_ID, EFFECTS_ID, MODULE_ID, wrapMethod} from "./shared.mjs";
 
 const calledShots = "swade-better-called-shots";
-const effectsId = "swade-better-effects";
 export const resolve = uuid => uuid && foundry.utils.fromUuidSync(uuid);
-export const effectsApi = () => game.modules.get(effectsId)?.api;
+export const effectsApi = () => game.modules.get(EFFECTS_ID)?.api;
 const attrLabel = key => CONFIG.SWADE?.attributes[key]?.long;
 
 export function attackShots(message, attack) {
@@ -85,7 +84,7 @@ export function rollOutcome(message) {
   const roll = message.significantRoll;
   const total = roll?.total;
   if (!Number.isFinite(total)) return {};
-  const context = message.flags?.[effectsId]?.context ?? roll.options?.[effectsId] ?? roll.terms?.[0]?.options?.[effectsId];
+  const context = message.flags?.[EFFECTS_ID]?.context ?? roll.options?.[EFFECTS_ID] ?? roll.terms?.[0]?.options?.[EFFECTS_ID];
   const critical = message.isCritfail ?? roll.isCritfail;
   const tn = context?.opposition?.targetNumber ?? context?.response?.targetNumber ?? context?.request?.targetNumber
     ?? roll.targetNumber ?? roll.options?.targetNumber ?? 4;

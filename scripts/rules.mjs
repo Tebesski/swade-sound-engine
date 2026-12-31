@@ -21,8 +21,15 @@ export const soundFlagSources = Object.freeze({
   item: "Item flags"
 });
 
+export const equipmentFlagSources = Object.freeze({
+  sourceEquipped: {side: "source", state: "equipped"},
+  sourceCarried: {side: "source", state: "carried"},
+  targetEquipped: {side: "target", state: "equipped"},
+  targetCarried: {side: "target", state: "carried"}
+});
+
 export const soundFlagExamples = Object.freeze({
-  roll: "weapon,melee,silver",
+  roll: "weapon,melee,sharp;weapon,ranged,!sharp,raise-*",
   opposed: "grapple",
   actor: "wounded-*",
   attacker: "dim-light",
@@ -33,7 +40,12 @@ export const soundFlagExamples = Object.freeze({
 
 const cleanName = value => String(value ?? "").trim().toLowerCase();
 const noRules = Object.freeze([]);
-const variationFields = ["name", "src", "delay", "phase", "result", "effect", "trait", "action", "power", "flags", "files"];
+const variationFields = ["name", "src", "delay", "chance", "volume", "layerOnMiss", "phase", "result", "effect", "trait", "action", "power", "flags", "files"];
+
+export function percentage(value) {
+  const number = value == null || value === "" ? 100 : Number(value);
+  return Number.isFinite(number) ? Math.min(100, Math.max(0, Math.round(number))) : 100;
+}
 
 export function normalizeEntries(entries) {
   return (Array.isArray(entries) ? entries : []).filter(Boolean).map(entry => {
@@ -99,10 +111,9 @@ function flagPredicate(source, expression) {
     const flag = raw.trim();
     if (!flag) return [];
     const negate = flag.startsWith("!");
-    const value = negate ? flag.slice(1).trim() : flag;
+    const value = (negate ? flag.slice(1).trim() : flag).replaceAll("\\*", "*");
     if (!/[\p{L}\p{N}*]/u.test(value.normalize("NFKD"))) return [null];
-    // A received effect is a document context. Reuse Better Effects' non-roll predicate source.
-    const node = {op: "flag", source: source === "effect" ? "actor" : source, flag: value};
+    const node = {op: "flag", source, flag: value};
     return [negate ? {op: "not", child: node} : node];
   })).filter(group => group.length);
   if (!alternatives.length || alternatives.some(group => group.includes(null))) return {op: "any", children: []};
@@ -111,7 +122,6 @@ function flagPredicate(source, expression) {
 
 export function compileSoundRules(entries) {
   const byTrigger = new Map();
-  const sources = new Map();
   for (const entry of normalizeEntries(entries)) {
     const patterns = [...new Set(actorPatterns(entry.actors).map(cleanName))];
     if (!patterns.length) continue;
@@ -119,19 +129,22 @@ export function compileSoundRules(entries) {
     const wildcards = patterns.filter(pattern => pattern.includes("*")).map(glob);
     for (const {trigger, variations} of entry.behaviors) for (const sound of variations) {
       const src = String(sound.src ?? "").trim();
-      if (!src) continue;
+      const chance = percentage(sound.chance);
+      if (!src || chance === 0) continue;
       const files = src.includes("*") && Array.isArray(sound.files) ? sound.files : undefined;
-      if (!sources.has(src) || files) sources.set(src, files);
       const delay = Math.min(2_147_483_647, Math.max(0, Math.trunc(Number(sound.delay) || 0)));
       const predicates = Object.entries(sound.flags ?? {}).flatMap(([source, expression]) => {
-        if (!Object.hasOwn(soundFlagSources, source)) return [];
+        const equipment = Object.hasOwn(equipmentFlagSources, source) ? equipmentFlagSources[source] : undefined;
+        if (!equipment && !Object.hasOwn(soundFlagSources, source)) return [];
         if (source === "effect" && !["effect", "incapacitated"].includes(trigger)) return [];
-        const predicate = flagPredicate(source, expression);
-        return predicate ? [{source, predicate}] : [];
+        // Evaluate effects and individual items using Better Effects' non-roll predicate source.
+        const predicate = flagPredicate(equipment || source === "effect" ? "actor" : source, expression);
+        return predicate ? [{source, predicate, ...(equipment && {equipment})}] : [];
       });
       const selectorKey = trigger === "incapacitated" ? "effect" : trigger;
       const selector = cleanName(sound[selectorKey]);
-      const rule = {src, files, delay, predicates, result: sound.result || "",
+      const rule = {src, files, delay, chance, volume: percentage(sound.volume) / 100,
+        layerOnMiss: sound.layerOnMiss === true, predicates, result: sound.result || "",
         needsOutcome: !!sound.result || predicates.some(({source}) => source === "roll"),
         match: selector ? glob(selector) : null};
       const event = trigger === "move" ? (sound.phase === "end" ? "moveEnd" : "moveStart") : trigger;
@@ -149,8 +162,7 @@ export function compileSoundRules(entries) {
     }
   }
 
-  return {
-    sources,
+  const library = {
     has: trigger => byTrigger.has(trigger),
     forActor(trigger, name) {
       const index = byTrigger.get(trigger);
@@ -167,14 +179,27 @@ export function compileSoundRules(entries) {
       const rules = [...matches];
       index.cache.set(key, rules);
       return rules;
+    },
+    sourcesForActors(names) {
+      const sources = new Map();
+      const triggers = ["wound", "attack", "attacked", "effect", "incapacitated", "action", "trait", "power", "moveStart", "moveEnd", "turn"];
+      for (const trigger of triggers) for (const name of names) {
+        for (const {src, files, volume} of library.forActor(trigger, name)) {
+          if (!volume) continue;
+          if (!sources.has(src) || files?.length) sources.set(src, files);
+        }
+      }
+      return sources;
     }
   };
+  return library;
 }
 
 export function matchesSound(rule, event) {
   if (rule.result && rule.result !== event.result && !(rule.result === "success" && event.result === "raise")) return false;
   if (rule.match && !event.names?.().some(name => name && rule.match(cleanName(name)))) return false;
-  return rule.predicates.every(({source, predicate}) => {
+  return rule.predicates.every(({source, predicate, equipment}) => {
+    if (equipment) return event.testEquipment?.(equipment, predicate);
     const context = event.flagContext(source);
     return context && event.testPredicate?.(predicate, context);
   });

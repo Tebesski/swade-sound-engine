@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {installCuePlayback, playCue, preloadCues} from "../scripts/cues.mjs";
+import {canSelectCue, clearMissingCues, installCuePlayback, playCue, preloadCues, preloadSceneCues} from "../scripts/cues.mjs";
 import {audioFiles} from "../scripts/playback.mjs";
 
 function fixture(t, readAudio) {
   const saved = new Map(["game", "foundry", "fetch", "document", "ForgeVTT", "CONFIG"].map(key => [key, globalThis[key]]));
   t.after(() => { for (const [key, value] of saved) globalThis[key] = value; });
   const events = [], packets = [], downloads = [];
-  let now = 50000, listener, sequence = 0;
+  const listeners = new Map();
+  let now = 50000, sequence = 0;
   const buffers = new Map();
   buffers.setBuffer = buffers.set;
   const audio = {buffers, interface: {state: "running", decodeAudioData: async bytes => bytes}};
   globalThis.document = {addEventListener() {}};
   globalThis.game = {audio, user: {id: "local"}, time: {get serverTime() { return now; }},
-    socket: {on(name, callback) { listener = callback; }, emit(name, packet) { packets.push({name, ...packet}); }}};
+    socket: {on(name, callback) { listeners.set(name, callback); },
+      emit(name, packet, options) { packets.push({name, ...packet, ...(options && {options})}); }}};
   globalThis.fetch = async src => {
     downloads.push(src);
     return {ok: true, arrayBuffer: () => readAudio?.(src) ?? new ArrayBuffer(4)};
@@ -28,7 +30,8 @@ function fixture(t, readAudio) {
     async stop() { events.push({src: this.src, stopped: true}); }
   }}};
   installCuePlayback();
-  return {audio, events, packets, downloads, advance(ms) { now += ms; }, receive: packet => listener(packet)};
+  return {audio, events, packets, downloads, advance(ms) { now += ms; },
+    receive: (packet, name = "module.swade-sound-engine", sender) => listeners.get(name)(packet, sender)};
 }
 
 test("distinct rapid shots share one download and broadcast before sender audio is ready", async t => {
@@ -106,4 +109,62 @@ test("shared Forge wildcard requests use the Assets Library and reuse an in-prog
   assert.deepEqual(browsed, [{source: "forgevtt", path: pattern, wildcard: true}]);
   assert.deepEqual(downloads, [src]);
   assert.deepEqual(events.map(event => event.src), [src]);
+});
+
+test("private cues use server-side recipients and the same expiry checks without playing for the sender", async t => {
+  const {events, packets, downloads, receive} = fixture(t);
+  await playCue("private.ogg", {broadcast: true, recipients: ["gm"]});
+  const [sent] = packets;
+  assert.equal(sent.name, "playAudio");
+  assert.equal(sent.autoplay, false);
+  assert.deepEqual(sent.options, {recipients: ["gm"]});
+  assert.deepEqual(events, []);
+  assert.deepEqual(downloads, []);
+  sent["swade-sound-engine"].sender = "roller";
+  receive(sent, "playAudio", "somebody-else");
+  assert.deepEqual(downloads, []);
+  receive(sent, "playAudio", "roller");
+  await new Promise(setImmediate);
+  assert.deepEqual(events.map(event => event.src), ["private.ogg"]);
+});
+
+test("wildcards keep their random choice when another file is already cached", async t => {
+  const {audio, events, packets} = fixture(t);
+  audio.buffers.set("cached.ogg", new ArrayBuffer(4));
+  t.mock.method(Math, "random", () => .99);
+  await playCue("fixture-*.ogg", {files: ["cached.ogg", "cold.ogg"], broadcast: true});
+  assert.equal(packets[0].src, "cold.ogg");
+  assert.equal(events[0].src, "cold.ogg");
+});
+
+test("scene preloading enforces its byte budget and leaves oversized files playable on demand", async t => {
+  const {audio, events, downloads} = fixture(t);
+  const size = 256 * 1024;
+  globalThis.fetch = async src => {
+    downloads.push(src);
+    const bytes = src === "large.ogg" ? size * 2 : size;
+    return new Response(new Uint8Array(bytes), {headers: {"content-length": String(bytes)}});
+  };
+  preloadSceneCues("budget-test", ["large.ogg", ...Array.from({length: 12}, (_, index) => `clip-${index}.ogg`)]);
+  await new Promise(setImmediate);
+  assert.equal(audio.buffers.size, 8);
+  assert.equal(audio.buffers.has("large.ogg"), false);
+  await playCue("large.ogg");
+  assert.equal(events[0].src, "large.ogg");
+});
+
+test("a known missing clip can fall back before broadcast and becomes eligible after a library refresh", async t => {
+  const {packets} = fixture(t);
+  const path = "missing-on-host.ogg";
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; return new Response(null, {status: 404}); };
+  await assert.rejects(playCue(path, {preview: true}), /404/);
+  assert.equal(canSelectCue(path), false);
+  let fallback = 0;
+  await playCue(path, {broadcast: true, onUnavailable: () => fallback++});
+  assert.equal(fallback, 1);
+  assert.equal(requests, 1);
+  assert.deepEqual(packets, []);
+  clearMissingCues();
+  assert.equal(canSelectCue(path), true);
 });

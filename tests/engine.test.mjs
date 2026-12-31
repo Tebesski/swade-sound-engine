@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {installSfxEngine, suppressionSoundShots} from "../scripts/engine.mjs";
+import {installSfxEngine, setSfxEngineRules, suppressionSoundShots} from "../scripts/engine.mjs";
 import {compileSoundRules, matchesSound, missingActorPatterns, normalizeEntries} from "../scripts/rules.mjs";
-import {COMBAT_ID, MODULE_ID} from "../scripts/shared.mjs";
+import {COMBAT_ID, EFFECTS_ID, MODULE_ID} from "../scripts/shared.mjs";
 import {indexAudioFiles, playSound} from "../scripts/playback.mjs";
+import {exportLibrary, mergeLibraries, parseLibrary} from "../scripts/library-transfer.mjs";
 
 const sounds = triggers => triggers.map(trigger => ({trigger, src: trigger + ".ogg"}));
 
@@ -47,6 +48,113 @@ test("Suppressive Fire waits for casualty selection before playing its pending r
     {uuid: "c", outcome: "raise"}, {uuid: "d", outcome: "raise"}];
   assert.deepEqual(suppressionSoundShots({selected: null, results}).map(row => row.result), ["miss", "distracted"]);
   assert.deepEqual(suppressionSoundShots({selected: ["c"], results}, true).map(row => row.result), ["hit", "distracted"]);
+});
+
+test("a sword miss randomly selects one eligible sound across Attack and Attacked", () => {
+  const callbacks = new Map(), played = [];
+  const swordFlags = String.raw`*longsword\*;\*sword\*;\*shortsword\*;\*scimitar\*;\*sablya\*;\*sabre\*;\*saber*`;
+  const sword = {uuid: "Actor.source.Item.sword", type: "weapon", tags: ["longsword", "material-steel"],
+    system: {equipStatus: 4}};
+  const shield = {type: "shield", tags: ["material-steel"], system: {equipStatus: 2}};
+  const spare = {type: "weapon", tags: ["material-steel"], system: {equipStatus: 1, quantity: 1}};
+  const defenderSword = {type: "weapon", tags: ["material-steel"], system: {equipStatus: 5}};
+  const defenderSpare = {type: "weapon", tags: ["material-steel"], system: {equipStatus: 1}};
+  const attacker = {name: "Swordsman", items: [sword, spare]};
+  const target = {uuid: "Scene.arena.Token.guard", actor: {name: "Guard", tags: ["armor-torso", "material-steel", "shield"],
+    items: [defenderSword, defenderSpare, shield]}};
+  const steelWeapon = "weapon,material-steel";
+  const entries = [
+    {actors: "Swordsman", sounds: [
+      {trigger: "attack", src: "swoosh.ogg", result: "miss", flags: {roll: swordFlags}},
+      {trigger: "attack", src: "armor.ogg", result: "miss", flags: {roll: swordFlags, target: String.raw`\*armor\*,material-steel`}},
+      {trigger: "attack", src: "reserve.ogg", result: "hit", flags: {sourceCarried: steelWeapon, targetCarried: steelWeapon}}
+    ]},
+    {actors: "Guard", sounds: [
+      {trigger: "attacked", src: "shield.ogg", flags: {actor: "shield,material-steel", roll: "weapon"}},
+      {trigger: "attacked", src: "parry.ogg", result: "miss", flags: {sourceEquipped: steelWeapon, targetEquipped: steelWeapon}}
+    ]}
+  ];
+  const testPredicate = (node, context) => {
+    if (node.op === "any") return node.children.some(child => testPredicate(child, context));
+    if (node.op === "all") return node.children.every(child => testPredicate(child, context));
+    if (node.op === "not") return !testPredicate(node.child, context);
+    // These fixture flags are slugs. Match globs and treat a literal backslash as a separator.
+    const pattern = node.flag.replaceAll("\\", "-").replaceAll("*", ".*");
+    return context[node.source]?.some(flag => new RegExp(`^${pattern}$`).test(flag));
+  };
+  const effects = {getFlags: doc => doc.tags ?? [], getRollContext: message => message.context, testPredicate};
+  globalThis.game = {user: {id: "local"}, modules: new Map([[EFFECTS_ID, {api: effects}]]), scenes: new Map()};
+  globalThis.CONFIG = {Item: {documentClass: class {}}, SWADE: {CONST: {EQUIP_STATE: {CARRIED: 1}}}};
+  globalThis.foundry = {utils: {fromUuidSync: uuid => [target, sword].find(doc => doc.uuid === uuid)},
+    audio: {AudioHelper: {play: ({src}) => played.push(src)}}};
+  globalThis.Hooks = {on: (hook, callback) => callbacks.set(hook, callback)};
+  installSfxEngine(entries);
+
+  const attack = {kind: "melee", itemUuid: sword.uuid, targets: [{uuid: target.uuid, tn: 6}]};
+  const message = {speakerActor: attacker, significantRoll: {total: 5, options: {rollType: "trait"}},
+    flags: {[COMBAT_ID]: {attack}}, context: {hasRoll: true, roll: ["attack"], targetUuids: [target.uuid]}};
+  const fire = (random, roll = message) => {
+    const original = Math.random;
+    Math.random = Array.isArray(random) ? () => random.shift() : () => random;
+    try { callbacks.get("createChatMessage")(roll, {}, "local"); }
+    finally { Math.random = original; }
+    return played.splice(0);
+  };
+  assert.deepEqual([0, .25, .5, .75].map(random => fire(random)),
+    [["shield.ogg"], ["parry.ogg"], ["swoosh.ogg"], ["armor.ogg"]]);
+
+  const parry = entries[1].sounds[1];
+  parry.chance = 25;
+  setSfxEngineRules(entries);
+  assert.deepEqual(fire([.24, .25]), ["parry.ogg"]);
+  assert.deepEqual(fire([.25, .4]), ["swoosh.ogg"]);
+  parry.chance = 0;
+  setSfxEngineRules(entries);
+  assert.deepEqual(fire(.4), ["swoosh.ogg"]);
+  delete parry.chance;
+  setSfxEngineRules(entries);
+
+  const originalArmor = entries[0].sounds[1];
+  entries[0].sounds[1] = {...originalArmor, src: "removed-*.ogg", files: []};
+  setSfxEngineRules(entries);
+  assert.deepEqual(fire(.99), ["swoosh.ogg"]);
+  entries[0].sounds[1] = originalArmor;
+  setSfxEngineRules(entries);
+
+  // Neither a carried sword nor steel from a different equipped item can satisfy the source's equipped check.
+  sword.tags = ["longsword"];
+  attacker.items.push(shield);
+  assert.deepEqual(fire(.4), ["swoosh.ogg"]);
+  sword.tags.push("material-steel");
+  defenderSword.system.equipStatus = 0;
+  assert.deepEqual(fire(.4), ["swoosh.ogg"]);
+
+  message.significantRoll.total = 6;
+  assert.deepEqual(fire(0), ["shield.ogg", "reserve.ogg"]);
+  defenderSpare.system.equipStatus = 3;
+  assert.deepEqual(fire(0), ["shield.ogg"]);
+  defenderSpare.system.equipStatus = 1;
+  spare.system.quantity = 0;
+  assert.deepEqual(fire(0), ["shield.ogg"]);
+
+  // A shot without a resolved defender must not borrow the previous defender's inventory.
+  message.significantRoll.total = 3;
+  attack.targets = [];
+  assert.deepEqual(fire(.9), ["swoosh.ogg"]);
+
+  attack.targets = [{uuid: target.uuid, tn: 6}];
+  const [swoosh] = entries[0].sounds;
+  swoosh.result = "";
+  swoosh.layerOnMiss = true;
+  swoosh.volume = 35;
+  setSfxEngineRules(entries);
+  const volumes = [];
+  foundry.audio.AudioHelper.play = ({src, volume}) => { played.push(src); volumes.push(volume); };
+  assert.deepEqual(fire(.99), ["swoosh.ogg", "armor.ogg"]);
+  assert.deepEqual(volumes.splice(0), [.35, 1]);
+  message.significantRoll.total = 8;
+  assert.deepEqual(fire(.99), ["shield.ogg", "swoosh.ogg"]);
+  assert.deepEqual(volumes, [1, .35]);
 });
 
 test("audio conditions distinguish sources, target range, and resolved damage flags", () => {
@@ -191,5 +299,58 @@ test("wildcard preview shares an in-flight lookup and indexed wildcards work for
   assert.equal(browses, 2);
   assert.deepEqual(played.map(([, global]) => global), [false, true, true]);
   assert.ok(played.every(([path]) => /^test-(?:one|two)\.ogg$/.test(path)));
+});
+
+test("saving reports empty wildcard listings and retains the previous index if a browse fails", async t => {
+  t.mock.method(console, "warn", () => {});
+  globalThis.CONFIG = {ux: {FilePicker: {async browse(_source, path) {
+    if (path === "offline-*.ogg") throw new Error("File host is offline");
+    return {files: []};
+  }}}};
+  const entries = normalizeEntries([{actors: "*", sounds: [
+    {trigger: "wound", src: "offline-*.ogg"}, {trigger: "wound", src: "empty-*.ogg"}
+  ]}]);
+  const previous = normalizeEntries([{actors: "*", sounds: [
+    {trigger: "wound", src: "offline-*.ogg", files: ["offline-last.ogg"]},
+    {trigger: "wound", src: "empty-*.ogg", files: ["empty-deleted.ogg"]}
+  ]}]);
+  let issues;
+  await indexAudioFiles(entries, {previous, onIssue: result => { issues = result; }});
+  assert.deepEqual(entries[0].behaviors[0].variations.map(rule => rule.files), [["offline-last.ogg"], []]);
+  assert.deepEqual(issues, {unmatched: ["empty-*.ogg"], failed: ["offline-*.ogg"]});
+});
+
+test("ordinary indexing reuses saved wildcard paths when sound options change", async () => {
+  let browses = 0;
+  globalThis.CONFIG = {ux: {FilePicker: {async browse(_source, path) {
+    browses++;
+    assert.equal(path, "added-*.ogg");
+    return {files: ["added-one.ogg"]};
+  }}}};
+  const previous = normalizeEntries([{actors: "*", sounds: [
+    {trigger: "wound", src: "saved-*.ogg", files: ["saved-one.ogg"]}
+  ]}]);
+  const entries = normalizeEntries([{actors: "*", sounds: [
+    {trigger: "wound", src: "saved-*.ogg", volume: 50}, {trigger: "wound", src: "added-*.ogg"}
+  ]}]);
+  await indexAudioFiles(entries, {previous, refresh: false});
+  assert.equal(browses, 1);
+  assert.deepEqual(entries[0].behaviors[0].variations.map(sound => sound.files), [["saved-one.ogg"], ["added-one.ogg"]]);
+});
+
+test("whole-library export preserves rules and merge skips identical entries", () => {
+  const current = normalizeEntries([{name: "Swords", actors: "*", sounds: [
+    {trigger: "attack", src: "blade-*.ogg", layerOnMiss: true, chance: 50, volume: 40,
+      flags: {roll: "*longsword*"}, files: ["blade-a.ogg"]}
+  ]}]);
+  const imported = parseLibrary(exportLibrary(current));
+  const sound = imported[0].behaviors[0].variations[0];
+  assert.equal(sound.files, undefined);
+  assert.equal(sound.volume, 40);
+  assert.equal(sound.layerOnMiss, true);
+  assert.deepEqual(mergeLibraries(current, imported), current);
+  sound.volume = 60;
+  assert.deepEqual(mergeLibraries(current, imported), [...current, ...imported]);
+  assert.throws(() => parseLibrary('{"format":"swade-sound-engine","version":1,"entries":[null]}'));
 });
 

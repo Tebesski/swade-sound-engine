@@ -24,7 +24,9 @@ export function audioFiles(pattern, {refresh = false} = {}) {
   const entry = {expires: Infinity};
   wildcards.set(pattern, entry);
   let timer;
-  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({}), 12000); });
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("Audio file listing timed out")), 12000);
+  });
   entry.request = Promise.race([browseWildcard(pattern), timeout]).then(({files = []}) => {
     entry.files = files;
     entry.expires = Date.now() + (files.length ? 60000 : 5000);
@@ -36,44 +38,75 @@ export function audioFiles(pattern, {refresh = false} = {}) {
   return entry.request;
 }
 
-export async function playSound(path, broadcast = false, indexedFiles, {preview = false} = {}) {
+export async function playSound(path, broadcast = false, indexedFiles, {preview = false, recipients, onUnavailable, volume = 1} = {}) {
   const cues = game.modules?.get(MODULE_ID)?.api;
-  if (cues?.play) return !!(await cues.play(path, {broadcast, files: indexedFiles, preview}));
+  if (cues?.play) return !!(await cues.play(path, {
+    broadcast, files: indexedFiles, preview, recipients, onUnavailable, volume, simultaneous: true
+  }));
   let src = path;
   if (path?.includes("*")) {
-    if (!indexedFiles && game.user?.hasPermission?.("FILES_BROWSE") === false) return false;
-    const files = indexedFiles ?? audioFiles(path);
+    const files = indexedFiles ?? (game.user?.hasPermission?.("FILES_BROWSE") === false ? [] : audioFiles(path));
     const choices = Array.isArray(files) ? files : await files;
     src = choices[Math.floor(Math.random() * choices.length)];
   }
-  if (!src) return false;
-  const sound = await foundry.audio.AudioHelper.play({src, channel: "interface", autoplay: true}, broadcast);
+  if (!src) { onUnavailable?.(); return false; }
+  const data = {src, channel: "interface", autoplay: true, volume};
+  if (recipients) {
+    const remote = recipients.filter(id => id !== game.user.id);
+    if (broadcast && remote.length) game.socket.emit("playAudio", data, {recipients: remote});
+    if (!recipients.includes(game.user.id)) return broadcast && remote.length > 0;
+  }
+  const sound = await foundry.audio.AudioHelper.play(data, broadcast && !recipients);
   return !sound?.failed;
 }
 
-// Only users with file browsing permission can expand wildcards. Save a shared
-// snapshot so any player can immediately select and play the same library.
-export async function indexAudioFiles(entries) {
-  const variations = entries.flatMap(entry => entry.behaviors.flatMap(behavior => behavior.variations));
-  const patterns = [...new Set(variations.map(sound => sound.src?.trim()).filter(src => src?.includes("*")))];
+const variationsIn = entries => entries.flatMap(entry => entry.behaviors.flatMap(behavior => behavior.variations));
+const wildcard = sound => typeof sound.src === "string" && sound.src.includes("*") ? sound.src.trim() : undefined;
+
+export function savedAudioIndexes(entries) {
+  return new Map(variationsIn(entries).filter(sound => wildcard(sound) && Array.isArray(sound.files))
+    .map(sound => [wildcard(sound), sound.files]));
+}
+
+export function needsAudioIndex(entries) {
+  return variationsIn(entries).some(sound => wildcard(sound) && !Array.isArray(sound.files));
+}
+
+export function applyAudioIndexes(entries, indexes, {replace = false} = {}) {
+  let changed = false;
+  for (const sound of variationsIn(entries)) {
+    const files = indexes.get(wildcard(sound));
+    if (!files || (!replace && Array.isArray(sound.files))) continue;
+    if (sound.files?.length === files.length && files.every((path, i) => path === sound.files[i])) continue;
+    sound.files = files;
+    changed = true;
+  }
+  return changed;
+}
+
+// Persist listings so players with no file browsing permission can resolve wildcards.
+export async function indexAudioFiles(entries, {previous = [], refresh = true, onIssue, onIndexed} = {}) {
+  applyAudioIndexes(entries, savedAudioIndexes(previous));
+  const existing = savedAudioIndexes(entries);
+  applyAudioIndexes(entries, existing);
+  const patterns = [...new Set(variationsIn(entries).map(wildcard).filter(path => path && (refresh || !existing.has(path))))];
   const indexed = new Map();
+  const unmatched = [];
+  const failed = [];
   for (let offset = 0; offset < patterns.length; offset += 6) {
     await Promise.all(patterns.slice(offset, offset + 6).map(async pattern => {
       try {
-        indexed.set(pattern, await audioFiles(pattern, {refresh: true}));
+        const files = await audioFiles(pattern, {refresh: true});
+        indexed.set(pattern, files);
+        if (!files.length) unmatched.push(pattern);
       } catch (error) {
+        failed.push(pattern);
         console.warn("swade-sound-engine | Could not index audio files", pattern, error);
       }
     }));
   }
-  for (const sound of variations) {
-    const files = indexed.get(sound.src?.trim());
-    if (files) sound.files = files;
-  }
+  applyAudioIndexes(entries, indexed, {replace: true});
+  if (indexed.size) onIndexed?.(indexed);
+  if (unmatched.length || failed.length) onIssue?.({unmatched, failed});
   return entries;
-}
-
-export function warmSounds(sources) {
-  const cues = game.modules?.get(MODULE_ID)?.api;
-  cues?.preload?.(Array.from(sources, ([path, files]) => ({path, files})));
 }

@@ -1,5 +1,6 @@
 export const MODULE_ID = "swade-sound-engine";
 export const COMBAT_ID = "swade-better-combat";
+export const EFFECTS_ID = "swade-better-effects";
 export const RULES_SETTING = "sfxEngineRules";
 
 export function wrapMethod(object, name, wrapper) {

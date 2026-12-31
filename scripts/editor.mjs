@@ -1,6 +1,7 @@
-import {missingActorPatterns, soundFlagExamples, soundFlagSources, soundTriggers} from "./rules.mjs";
+import {equipmentFlagSources, missingActorPatterns, percentage, soundFlagExamples, soundFlagSources, soundTriggers} from "./rules.mjs";
 import {playSound} from "./playback.mjs";
 import {MODULE_ID, report} from "./shared.mjs";
+import {exportLibrary, mergeLibraries, parseLibrary} from "./library-transfer.mjs";
 
 const escape = value => foundry.utils.escapeHTML(String(value ?? ""));
 const field = (row, key) => row.querySelector(`[data-field="${key}"]`);
@@ -24,6 +25,28 @@ function input(key, label, value, placeholder = "") {
   return `<label><span>${label}</span><input type="text" data-field="${key}" value="${escape(value)}" placeholder="${escape(placeholder)}"></label>`;
 }
 
+function equipmentConditions(side, flags) {
+  return `<details class="sse-conditions">
+    <summary>${side === "source" ? "Source conditions" : "Target conditions"}</summary>
+    <div class="sse-body">
+      <p class="hint">${side === "source" ? "Attacker or acting actor." : "Defender or recipient."}
+        All flags in a comma group must match the same item. Carried uses the SWADE Carried status.</p>
+      ${Object.entries(equipmentFlagSources).filter(([, condition]) => condition.side === side).map(([key, {state}]) =>
+        `<label><span>${state === "equipped" ? "Equipped" : "Carried"} items have flags</span>
+          <input type="text" data-flag="${key}" value="${escape(flags?.[key])}" placeholder="weapon,material-steel"></label>`).join("")}
+    </div>
+  </details>`;
+}
+
+function percentageControl(key, label, value) {
+  const percent = percentage(value);
+  return `<fieldset class="sse-percentage" data-percentage>
+    <legend>${label} (%)</legend>
+    <input type="range" min="0" max="100" step="1" value="${percent}" aria-label="${label} slider">
+    <input type="number" data-field="${key}" required min="0" max="100" step="1" value="${percent}" aria-label="${label} (%)">
+  </fieldset>`;
+}
+
 function variationRow(sound = {}, open = false) {
   const title = sound.name || "Variation";
   return `<details class="sse-variation"${open ? " open" : ""}>
@@ -40,6 +63,10 @@ function variationRow(sound = {}, open = false) {
         ${button("preview", "play", "Preview sound", true)}
       </div>
       <div class="sse-grid">
+        ${percentageControl("chance", "Trigger chance", sound.chance)}
+        ${percentageControl("volume", "Volume", sound.volume)}
+      </div>
+      <div class="sse-grid">
         <label><span>Delay (ms)</span><input type="number" min="0" step="1" data-field="delay" value="${escape(sound.delay ?? 0)}"></label>
         <label data-when="attack attacked"><span>Attack result</span>${select("attackResult", attackResults, sound.result)}</label>
         <label data-when="trait action power"><span>Roll outcome</span>${select("rollResult", rollResults, sound.result)}</label>
@@ -48,6 +75,10 @@ function variationRow(sound = {}, open = false) {
         <div data-when="action">${input("action", "Action name", sound.action, "Any action")}</div>
         <div data-when="power">${input("power", "Power name", sound.power, "Any power")}</div>
       </div>
+      <label class="sse-layer" data-when="attack attacked">
+        <input type="checkbox" data-field="layerOnMiss"${sound.layerOnMiss === true ? " checked" : ""}>
+        <span>Layer on misses</span>
+      </label>
       <div class="sse-line" data-when="trait">
         ${input("trait", "Attribute or skill", sound.trait, "Any trait")}
         ${game.modules.get("swade-better-setting")?.api?.openTraitPicker ? button("pick-trait", "list", "Choose trait", true) : ""}
@@ -55,13 +86,15 @@ function variationRow(sound = {}, open = false) {
       <details class="sse-conditions">
         <summary>Better Effects conditions</summary>
         <div class="sse-body">
-          <p class="hint">Roll flags describe the action. Use Item flags for the weapon or power used, Target flags for the defender's equipment, and Actor flags for the actor who triggers the sound.</p>
+          <p class="hint">Roll flags describe the action. Item flags check the weapon or power used. Target flags check the defender's combined flags. Actor flags check the actor who triggers the sound.</p>
           <p class="hint">Separate AND conditions with commas and OR groups with semicolons. Use ! for NOT and * as a wildcard.</p>
           ${Object.entries(soundFlagSources).map(([key, label]) => `<label${key === "effect" ? ' data-when="effect incapacitated"' : ""}><span>${label}</span>
             <input type="text" data-flag="${key}" value="${escape(sound.flags?.[key])}"
               placeholder="${soundFlagExamples[key]}"></label>`).join("")}
         </div>
       </details>
+      ${equipmentConditions("source", sound.flags)}
+      ${equipmentConditions("target", sound.flags)}
     </div>
   </details>`;
 }
@@ -74,6 +107,7 @@ function behaviorRow({trigger, variations = []}, open = false) {
         <label><span>Behavior</span>${select("trigger", soundTriggers, trigger)}</label>
         ${button("remove-behavior", "trash", "Remove behavior", true)}
       </div>
+      <p class="hint" data-miss-note hidden>On a miss, layered sounds play alongside one random result sound. Each variation must pass its trigger chance.</p>
       <div class="sse-variations">${variations.map(sound => variationRow(sound)).join("")}</div>
       ${button("add-variation", "plus", "Add variation")}
     </div>
@@ -104,6 +138,8 @@ function readVariation(row, trigger) {
     : ["trait", "action", "power"].includes(trigger) ? read(row, "rollResult") : "";
   return {
     name: read(row, "name"), src: read(row, "src"), delay: Number(read(row, "delay")) || 0,
+    chance: percentage(read(row, "chance")), volume: percentage(read(row, "volume")),
+    ...(["attack", "attacked"].includes(trigger) && field(row, "layerOnMiss").checked && {layerOnMiss: true}),
     ...(result && {result}), ...(trigger === "move" && {phase: read(row, "phase")}),
     ...(["effect", "incapacitated"].includes(trigger) && {effect: read(row, "effect")}),
     ...(["trait", "action", "power"].includes(trigger) && {[trigger]: read(row, trigger)}),
@@ -132,6 +168,7 @@ function updateBehaviors(entry, traits) {
     const control = field(row, "trigger");
     for (const option of control.options) option.disabled = option.value !== control.value && used.has(option.value);
     row.querySelector("[data-summary-behavior]").textContent = soundTriggers[control.value];
+    row.querySelector("[data-miss-note]").hidden = !["attack", "attacked"].includes(control.value);
     for (const variation of row.querySelectorAll(set.variation)) updateVariation(variation, control.value, traits);
   }
   entry.querySelector('[data-sse-action="add-behavior"]').disabled = used.size === Object.keys(soundTriggers).length;
@@ -172,6 +209,7 @@ function bindEditor(root, traits) {
   const search = root.querySelector("[data-search]");
   const empty = root.querySelector("[data-empty]");
   const status = root.querySelector("[data-directory]");
+  const importFile = root.querySelector("[data-import-file]");
   const checks = new WeakMap();
   let directory;
   const validate = row => {
@@ -210,7 +248,36 @@ function bindEditor(root, traits) {
   search.addEventListener("keydown", event => {
     if (event.key === "Enter") event.preventDefault();
   });
+  const readLibrary = () => [...list.children].map(readEntry);
+  importFile.addEventListener("change", async () => {
+    const file = importFile.files?.[0];
+    importFile.value = "";
+    if (!file) return;
+    try {
+      const imported = parseLibrary(await file.text());
+      const mode = await foundry.applications.api.DialogV2.wait({
+        window: {title: "Import sound compendium"}, rejectClose: false,
+        content: "<p>Merge adds new entries to this draft. Replace clears the draft and uses the imported entries. Use Save to apply the import.</p>",
+        buttons: [{action: "merge", label: "Merge", default: true}, {action: "replace", label: "Replace"},
+          {action: "cancel", label: "Cancel"}]
+      });
+      if (!root.isConnected || !["merge", "replace"].includes(mode)) return;
+      const entries = mode === "merge" ? mergeLibraries(readLibrary(), imported) : imported;
+      search.value = "";
+      list.innerHTML = entries.map(entry => entryRow(entry)).join("");
+      for (const row of list.children) {
+        updateBehaviors(row, traits);
+        validate(row);
+      }
+      filter();
+    } catch (error) { report(error); }
+  });
   const onEdit = ({target}) => {
+    const pair = target.closest("[data-percentage]");
+    if (pair && target.value !== "") {
+      const counterpart = pair.querySelector(target.type === "range" ? 'input[type="number"]' : 'input[type="range"]');
+      counterpart.value = target.value;
+    }
     if (target.dataset.field === "name") {
       const row = target.closest(set.variation) ?? target.closest(set.entry);
       row.querySelector("[data-summary-name]").textContent = target.value.trim() || (row.matches(set.variation) ? "Variation" : "New entry");
@@ -226,6 +293,7 @@ function bindEditor(root, traits) {
   };
   root.addEventListener("input", onEdit);
   root.addEventListener("change", event => {
+    if (event.target.matches('[data-percentage] input[type="number"]')) event.target.value = percentage(event.target.value);
     onEdit(event);
     if (event.target.dataset.field === "trigger") updateBehaviors(event.target.closest(set.entry), traits);
   });
@@ -236,6 +304,10 @@ function bindEditor(root, traits) {
     const behavior = control.closest(set.behavior);
     const variation = control.closest(set.variation);
     switch (control.dataset.sseAction) {
+      case "import-library": importFile.click(); break;
+      case "export-library":
+        foundry.utils.saveDataToFile(exportLibrary(readLibrary()), "application/json", "swade-sound-compendium.json");
+        break;
       case "add-entry":
       case "duplicate-entry": {
         const data = entry ? readEntry(entry) : {};
@@ -283,7 +355,8 @@ function bindEditor(root, traits) {
       case "preview": {
         const path = read(variation, "src");
         if (!path) { ui.notifications.warn("Choose a sound to preview."); break; }
-        void playSound(path, false, undefined, {preview: true}).then(played => {
+        const volume = percentage(read(variation, "volume")) / 100;
+        void playSound(path, false, undefined, {preview: true, volume}).then(played => {
           if (!played) ui.notifications.warn("Could not play any audio from this path.");
         }).catch(report);
         break;
@@ -299,6 +372,12 @@ export function registerEditor(loadEntries, saveEntries) {
       const entries = await loadEntries();
       if (editor?.rendered) return editor.bringToFront();
       const traits = `sse-traits-${foundry.utils.randomID()}`;
+      const save = async (_event, control) => {
+        try {
+          await saveEntries([...control.form.querySelectorAll(set.entry)].map(readEntry), {refresh: control.dataset.action === "refresh"});
+          await dialog.close({submitted: true});
+        } catch (error) { report(error); }
+      };
       const dialog = editor = new foundry.applications.api.DialogV2({
         classes: ["sse-editor"], window: {title: "SFX Engine compendium", resizable: true},
         position: {width: 730, top: Math.round(window.innerHeight * 0.12)},
@@ -306,16 +385,17 @@ export function registerEditor(loadEntries, saveEntries) {
         content: `<label class="sse-search"><span>Search entries</span><input type="search" data-search placeholder="Entry, actor, or behavior"></label>
           <p class="hint">Separate actor names with commas. Use * to match actor names or choose a random audio file.</p>
           <p class="sse-warning" data-directory role="status" hidden></p>
+          <div class="sse-toolbar">
+            ${button("import-library", "file-import", "Import compendium")}
+            ${button("export-library", "file-export", "Export compendium")}
+            <input type="file" data-import-file accept=".json,application/json" aria-label="Import compendium file" hidden>
+          </div>
           <datalist id="${traits}">${traitOptions()}</datalist>
           <div class="sse-entries">${entries.map(entry => entryRow(entry)).join("")}</div>
           <p class="hint" data-empty hidden></p>
           ${button("add-entry", "plus", "Add entry")}`,
-        buttons: [{action: "save", label: "Save", default: true, async callback(_event, control) {
-          try {
-            await saveEntries([...control.form.querySelectorAll(set.entry)].map(readEntry));
-            await dialog.close({submitted: true});
-          } catch (error) { report(error); }
-        }}]
+        buttons: [{action: "save", label: "Save", default: true, callback: save},
+          {action: "refresh", label: "Save & refresh audio", callback: save}]
       });
       dialog.addEventListener("render", () => bindEditor(dialog.element, traits));
       return dialog.render({force: true});

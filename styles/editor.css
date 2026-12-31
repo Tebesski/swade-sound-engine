@@ -65,6 +65,26 @@
 .sse-editor label { display: grid; gap: .2rem; min-width: 0; }
 .sse-editor :is(input, file-picker) { min-width: 0; width: 100%; }
 .sse-editor p { margin: 0; }
+.sse-editor .sse-percentage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.75rem;
+  align-items: center;
+  gap: .6rem;
+  margin: 0;
+  padding: .2rem .5rem .45rem;
+}
+.sse-editor .sse-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+}
+.sse-editor .sse-layer {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  justify-self: start;
+}
+.sse-editor .sse-layer input { width: auto; }
 .sse-editor .sse-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));

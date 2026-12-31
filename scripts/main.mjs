@@ -1,6 +1,6 @@
 import {installSfxEngine, setSfxEngineRules} from "./engine.mjs";
 import {registerEditor} from "./editor.mjs";
-import {audioFiles, indexAudioFiles} from "./playback.mjs";
+import {applyAudioIndexes, audioFiles, indexAudioFiles, needsAudioIndex, savedAudioIndexes} from "./playback.mjs";
 import {normalizeEntries} from "./rules.mjs";
 import {COMBAT_ID, MODULE_ID, RULES_SETTING} from "./shared.mjs";
 import {installCuePlayback, playCue, preloadCues, prepareCue} from "./cues.mjs";
@@ -18,6 +18,37 @@ function readEntries() {
 }
 
 let migration;
+let writeTail = Promise.resolve();
+let saveRevision = 0;
+
+function writeLibrary(work) {
+  const next = writeTail.then(work);
+  writeTail = next.catch(() => {});
+  return next;
+}
+
+async function saveLibrary(entries, {refresh = false} = {}) {
+  const revision = ++saveRevision;
+  await writeLibrary(async () => {
+    applyAudioIndexes(entries, savedAudioIndexes(readEntries()));
+    await game.settings.set(MODULE_ID, RULES_SETTING, entries);
+  });
+  if (!refresh && !needsAudioIndex(entries)) return;
+  let issues, indexes;
+  void indexAudioFiles(structuredClone(entries), {
+    refresh, onIssue: result => { issues = result; }, onIndexed: result => { indexes = result; }
+  }).then(() => writeLibrary(async () => {
+    if (revision !== saveRevision) return;
+    if (indexes) {
+      const current = readEntries();
+      if (applyAudioIndexes(current, indexes, {replace: refresh}))
+        await game.settings.set(MODULE_ID, RULES_SETTING, current);
+    }
+    if (issues?.unmatched.length) ui.notifications.warn(`No audio files match ${issues.unmatched.join(", ")}.`);
+    if (issues?.failed.length) ui.notifications.warn(`Could not refresh audio listings for ${issues.failed.join(", ")}.`);
+  })).catch(error => console.warn(`${MODULE_ID} | Could not save audio listings`, error));
+}
+
 Hooks.once("init", () => {
   game.modules.get(MODULE_ID).api = Object.freeze({play: playCue, prepare: prepareCue, preload: preloadCues, resolveFiles: audioFiles});
   game.settings.register(MODULE_ID, RULES_SETTING, {
@@ -26,7 +57,7 @@ Hooks.once("init", () => {
   registerEditor(async () => {
     await migration;
     return readEntries();
-  }, async entries => game.settings.set(MODULE_ID, RULES_SETTING, await indexAudioFiles(entries)));
+  }, saveLibrary);
 });
 
 Hooks.once("ready", () => {
@@ -34,8 +65,6 @@ Hooks.once("ready", () => {
   const entries = readEntries();
   installSfxEngine(entries);
   if (!setting(MODULE_ID) && entries.length && game.users.activeGM?.isSelf) {
-    migration = indexAudioFiles(entries).then(prepared => {
-      if (!setting(MODULE_ID)) return game.settings.set(MODULE_ID, RULES_SETTING, prepared);
-    }).catch(error => console.warn(`${MODULE_ID} | Could not migrate the Better Combat sound entries`, error));
+    migration = saveLibrary(entries).catch(error => console.warn(`${MODULE_ID} | Could not migrate the Better Combat sound entries`, error));
   }
 });
